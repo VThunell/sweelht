@@ -42,6 +42,7 @@ source(file = "/Users/vitl0001/Documents/Projects/SWEel-lhts/script-functions-th
 source(file = "/Users/vitl0001/Documents/Projects/SWEel-lhts/script-functions-durif.R")
 
 options(ggplot2.continuous.colour = "viridis")
+discrete_cols <- viridis::plasma(12)[c(1,3,5,7,9,11)]
 theme_set(theme_minimal()) 
 
 # Set path
@@ -271,9 +272,10 @@ haros <- read_sf("/Users/vitl0001/Documents/Projects/SWEel-lhts/Huvudavrinnigsom
   rename(haro = text) 
 saveRDS(haros, paste0(home,"/R/prep_data/haro_polygons.rds"))
 
-ba_sf %>%
+haros %>%
   ggplot() +
-  geom_sf(aes(fill = sea_basin), color =NA)
+  geom_sf(aes(fill = haro), color =NA, show.legend = FALSE) +
+  geom_sf(data = ba_sf, aes(fill = sea_basin), color =NA, show.legend = FALSE)
 
 # # sea areas
 sa_sf <- read_sf("/Users/vitl0001/Documents/Projects/SWEel-lhts/Havsomraden_2016/Havsomraden_2016.shp") %>%
@@ -300,7 +302,7 @@ ca_sf <- ca %>%
   select(main_catch) %>%
   group_by(main_catch) %>%
   summarise() %>%
-  ungroup()
+  ungroup() 
 
 #save for plotting
 saveRDS(ca_sf, paste0(home,"/R/prep_data/catchment_polygons.rds"))
@@ -314,8 +316,8 @@ ca_sb <- ca %>%
   st_as_sf(sf_column_name = "geometry") %>%
   st_join(ba_sf %>% st_transform(4326), st_nearest_feature) %>%
   st_drop_geometry() %>%
-  select(main_catch,sea_basin)
-  
+  select(main_catch,sea_basin,up_area)
+
 # join in country info and drop non SE data points, use sweref99 as planar transformation for the join
 df_co <- df_sf %>%
   st_transform(3006) %>%
@@ -376,9 +378,11 @@ plot_map_Nord +
                mutate(Habitat = if_else(marine == "no", "Inland", "Marine")) %>%
                #filter(spat.unit == "Ö Sydkustens kustvatten" | is.na(spat.unit)) %>%
                add_utm_columns(ll_names = c("lon", "lat"), utm_crs = 32633), aes(X*1000, Y*1000, color = Habitat), size = 0.1) +
+  scale_color_manual(values = discrete_cols[c(1,6)])+ 
   guides(color = guide_legend(title.position = "top")) +
   labs(color = "") +
   theme(legend.position = "inside", legend.position.inside = c(0.18, 0.80))
+ggsave(paste0(home, "/figures/map_data.pdf"), width = 12, height = 12, units = "cm")
 
 ```
 

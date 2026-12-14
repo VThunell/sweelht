@@ -1,0 +1,2051 @@
+---
+title: "Swedish eel silvering model summary"
+subtitle: "SWEELHT"
+author: "Viktor Thunell" 
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format: 
+  html:
+    code-fold: true
+    code-summary: "Show code"
+    page-layout: full
+    embed-resources: true
+    toc: true
+knitr: 
+  opts_chunk:
+    fig.align: center
+    out-width: 80%
+editor: source
+execute: 
+  echo: true
+  eval: true
+  cache: true
+---
+
+# Latent classs logistic regression for eel migration probability
+
+## Load libraries
+
+```{r}
+#| message: false
+#| warning: false
+#| cache: false
+
+# Load libraries, install if needed
+pkgs <- c("tidyverse", "tidylog", "devtools","viridis","sf","patchwork","posterior","ggridges","arrow", "tidybayes","bayesplot","nimble","here","reshape2","sdmTMB","broom","scales")
+
+if(length(setdiff(pkgs,rownames(installed.packages()))) > 0){
+    install.packages(setdiff(pkgs, rownames(installed.packages())), dependencies = T)
+  }
+
+invisible(lapply(pkgs, library, character.only = T))
+
+devtools::source_url("https://raw.githubusercontent.com/VThunell/diasp-lht/main/R/functions/map-plot.R")
+options(ggplot2.continuous.colour = "viridis")
+# teme set
+theme_set(theme_minimal()) 
+discrete_cols <- viridis::plasma(5)
+
+
+# Set path
+home <- here::here()
+```
+
+## Read data
+
+```{r}
+#| message: false
+#| warning: false
+#| cache: false
+
+## Read data
+sweels <- readRDS(file = paste0(home, "/data/sweel_data_2026-10-12.RData"))
+```
+
+```{r}
+# get max male length
+male_ml <- sweels %>%
+  filter(sex == "male") %>%
+  summarise(ml=max(length,na.rm = TRUE)) %>%
+  mutate(ml = ml*1.1) %>%
+  pull(ml)
+
+# lets keep the blue ones as females:
+sweels %>%
+  mutate(ld = if_else(length > male_ml & is.na(sex),"pf","na")) %>%
+  ggplot() +
+  geom_point(aes(length, weight, color = ld)) +
+  facet_wrap(~sex)
+
+```
+
+## Silvering logistic regression model
+
+### Define data
+
+```{r}
+# filter females and keep only weights and lengths
+df.sweel <- sweels %>%
+  filter(!is.na(length)) %>%
+  mutate(weight = if_else(weight == 0, NA, weight)) %>%
+  # remove rows where used variables have at least two non NAs
+  filter(rowSums(!is.na(select(., visual_stage, weight, length, age))) >= 2) %>%
+  #keep the more than 65 cm long NA sex as females
+  mutate(sex = if_else(is.na(sex) & length > male_ml, "female", sex)) %>%
+  filter(sex == "female")
+
+# make the con,eye and pec index 
+abw <- df.sweel %>%
+  drop_na(weight,length) %>%
+  lm(data = ., log(weight) ~ log(length)) %>%
+  tidy()
+
+abe <- df.sweel %>%
+  drop_na(diameter_eye,length) %>%
+  lm(data = ., log(diameter_eye) ~ log(length)) %>%
+  tidy()
+
+abp <- df.sweel %>%
+  drop_na(length_pectoral,length) %>%
+  lm(data = ., log(length_pectoral) ~ log(length)) %>%
+  tidy()
+
+df.sweel2 <- df.sweel %>% 
+  mutate(silver_vis = case_when(visual_stage == "Blankål" ~ 1,
+                                visual_stage == "Halvblank ål" ~ NA,
+                                visual_stage %in% c("Gulål","Yngel","Juvenil") ~ 0,
+                                .default = NA),
+         length_sc = (length - mean(length, na.rm = TRUE)) / sd(length, na.rm = TRUE),
+         age_sc = (age - mean(age, na.rm = TRUE)) / sd(age, na.rm = TRUE),
+         con_index = weight/exp(abw$estimate[1] + abw$estimate[2]*log(length)),
+         pec_index = length_pectoral/exp(abp$estimate[1] + abp$estimate[2]*log(length)),
+         eye_index = diameter_eye/exp(abe$estimate[1] + abe$estimate[2]*log(length))) %>%
+  # some possible glass eels are distorting the con index, remove these
+  filter(con_index < 100 | is.na(con_index)) %>%
+  mutate(con_index_sc = (con_index - mean(con_index, na.rm = TRUE)) / sd(con_index, na.rm = TRUE),
+         pec_index_sc = (pec_index - mean(pec_index, na.rm = TRUE)) / sd(pec_index, na.rm = TRUE),
+         eye_index_sc = (eye_index - mean(eye_index, na.rm = TRUE)) / sd(eye_index, na.rm = TRUE),
+         sb = case_when(sea_basin == "VH" ~ 1,
+                        !sea_basin == "VH" ~ 2),
+         sa = as.integer(factor(sea_area)),
+         spat_unit = case_when(marine == "yes" ~ sea_basin,
+                               !is.na(haro) & marine == "no" ~ haro,
+                               is.na(haro) & marine == "no" ~ as.character(main_catch),
+                               .default = NA),
+         #spat_unit = if_else(marine == "yes", sb, main_catch),
+         su = as.integer(factor(spat_unit)),
+         habitat = if_else(marine == "yes", 1,0),
+         lat_sc = (lat - mean(lat, na.rm = TRUE)) / sd(lat, na.rm = TRUE),
+         ) %>%
+  mutate(silver_vis_orig = silver_vis,
+         ind_id = row_number())
+
+# id which su:s are balanced
+df.sweel3 <- df.sweel2 %>%
+  mutate(silvratio = mean(silver_vis == 1, na.rm = TRUE), .by = spat_unit) %>%
+  mutate(balance = if_else(silvratio < 0.1 | silvratio > 0.9 | is.na(silvratio), 0, 1))
+
+```
+
+### Some summaries for the manuscript
+```{r}
+# n eels in each habitat
+df.sweel3 %>%
+  summarise(n=n(),.by=marine)
+
+# n haros covered by the data
+df.sweel3 %>%
+  distinct(haro)
+
+# n main catchments covered by the data (haros excluded)
+df.sweel3 %>%
+  #filter(is.na(haro),
+  #       marine == "no") %>%
+  distinct(main_catch)
+  
+df.sweel2%>%
+  summarise(n(),.by=visual_stage)
+
+```
+
+### Plot silvering data
+```{r}
+#In space
+plot_map_Nord +
+  geom_point(data = df.sweel3 %>%
+               mutate(Habitat = if_else(marine == "no", "Inland", "Marine")) %>%
+               add_utm_columns(ll_names = c("lon", "lat"), utm_crs = 32633), aes(X*1000, Y*1000, color = Habitat), size = 0.1) +
+  guides(color = guide_legend(title.position = "top")) +
+  labs(color = "") +
+  theme(legend.position = "inside", legend.position.inside = c(0.18, 0.80)) +
+  scale_color_viridis_d(option="C")
+ggsave(paste0(home, "/figures/map_data.pdf"), width = 17, height = 14, units = "cm")
+
+# density of length by visual classifier
+df.sweel3 %>%
+  filter(balance == 1) %>%
+  ggplot() +
+  geom_density(aes(length, fill = factor(silver_vis)), color = NA, alpha = 0.3) +
+  facet_wrap(~spat_unit, scales = "free")
+  
+df.sweel3 %>%
+  filter(balance == 0) %>%
+  ggplot() +
+  geom_density(aes(length, fill = factor(silver_vis)), color = NA, alpha = 0.3) +
+  facet_wrap(~spat_unit)
+
+# correlation between covariates
+df.sweel3 %>%
+  select(length_sc, age_sc, con_index_sc, pec_index_sc, eye_index_sc) %>%
+  drop_na(length_sc, age_sc, con_index_sc, pec_index_sc, eye_index_sc) %>%
+  ggpairs(
+  lower = list(continuous = wrap("smooth", alpha = 0.3, color = "blue")), # Scatter plots with trendline
+  diag = list(continuous = wrap("densityDiag", fill = "gray")),           # Density plots on diagonal
+  upper = list(continuous = wrap("cor", size = 4), progress = FALSE)
+) 
+
+# relationship between length, indices and visual classifer
+df.sweel3 %>%
+  ggplot(aes(length, silver_vis)) +
+  geom_point(size = 0.1, alpha = 0.3) +
+  facet_wrap(~su)
+
+a<-df.sweel3 %>%
+  ggplot() +
+  geom_density(aes(con_index_sc, fill = factor(silver_vis)), alpha = 0.5, color = NA, show.legend = FALSE) 
+b<-df.sweel3 %>%
+  ggplot() +
+  geom_density(aes(eye_index_sc, fill = factor(silver_vis)), alpha = 0.5, color = NA, show.legend = FALSE) 
+c<-df.sweel3 %>%
+  ggplot() +
+  geom_density(aes(pec_index_sc, fill = factor(silver_vis)), alpha = 0.5, color = NA) 
+
+a/b/c
+
+# relationship between length and le_cren, latitude
+df.sweel3 %>%
+  ggplot(aes(con_index_sc, length, color = factor(silver_vis))) +
+  geom_point(size = 0.1, alpha = 0.3, show.legend = FALSE) +
+  
+df.sweel3 %>%
+  ggplot(aes(eye_index_sc, length, color = factor(silver_vis))) +
+  geom_point(size = 0.1, alpha = 0.3, show.legend = FALSE) +
+  
+df.sweel3 %>%
+  ggplot(aes(pec_index_sc, length, color = factor(silver_vis))) +
+  geom_point(size = 0.1, alpha = 0.3, show.legend = FALSE) +
+  
+df.sweel3 %>%
+  ggplot(aes(lat_sc, length, color = factor(silver_vis))) +
+  geom_point(size = 0.1, alpha = 0.3, show.legend = FALSE) +
+  geom_smooth(method = "lm", se = TRUE)
+
+df.sweel3 %>%
+  ggplot(aes(con_index_sc, color = factor(silver_vis))) +
+    geom_density(show.legend = FALSE) +
+  
+df.sweel3 %>%
+  ggplot(aes(eye_index_sc, color = factor(silver_vis))) +
+    geom_density(show.legend = FALSE) +
+  
+df.sweel3 %>%
+  ggplot(aes(pec_index_sc, color = factor(silver_vis))) +
+    geom_density(show.legend = FALSE)   
+
+
+df.sweel3 %>%
+  ggplot(aes(factor(durif_stage),con_index_sc, color = factor(durif_stage))) +
+  geom_boxplot()
+  xlim(NA,3)
+# relationship between length and silver
+df.sweel3 %>%
+  ggplot() +
+  geom_histogram(aes(length, fill = factor(silver_vis)), alpha = 0.5)
+
+# LHTs of Durif staged eels
+df.sweel3 %>%
+  filter(!is.na(durif_stage)) %>%
+  ggplot(aes(length, factor(su), color = durif_stage)) +
+  geom_boxplot(outlier.color = "grey",
+               outlier.size = 0.5) +
+df.sweel3 %>%
+  filter(!is.na(visual_stage)) %>%
+  ggplot(aes(length, factor(su), color = visual_stage)) +
+  geom_boxplot(outlier.color = "grey",
+               outlier.size = 0.5) 
+
+df.sweel3 %>%
+  filter(!is.na(durif_stage)) %>%
+  ggplot(aes(age, factor(su), color = durif_stage)) +
+  geom_boxplot(outlier.color = "grey",
+               outlier.size = 0.5) 
+df.sweel3 %>%
+  filter(!is.na(durif_stage)) %>%
+  ggplot(aes(weight, factor(su), color = durif_stage)) +
+  geom_boxplot(outlier.color = "grey",
+               outlier.size = 0.5) 
+```
+### n over space and time 
+
+```{r}
+df.sweel3 %>%
+  summarise(count = n(), .by = c(su))
+
+df.sweel3 %>%
+  summarise(count = n(), .by = c(year, su)) %>%
+  ggplot(aes(year, factor(su), fill = count)) +
+  geom_tile(color = "gray30") +
+  #geom_vline(xintercept = 1998, color = "darkgrey") +
+  scale_fill_viridis_c() +
+  labs(y = "", x = "year") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### Source models / Load samples
+```{r, cache = FALSE}
+# Load samples
+sweelsilv.samples <- readRDS(paste0(home,"/data/samples/sweelsilv.samples_2026-11-06.RData"))
+
+sweelsilv.samples$WAIC #  395707 6/11
+
+set.seed(3)
+s.samples <- sweelsilv.samples$samples %>% 
+  as_draws() %>% resample_draws(ndraws = 1200)
+
+# # Or source model code and mcmc (load libs and data)
+# t <- Sys.time()
+# source(file = paste0(home,"/models_eel/model_sweel_silvering_4k.R"))
+# Sys.time() - t # approx 4.5 hours with 10000 hmc samples
+
+```
+
+### Traces, ess, and rhats
+
+Variables "s.sig","Ustar","U","mu.a.gl","sd.a.gl","alpha","bs","bt")
+```{r, cache = FALSE}
+variable.names(s.samples) %>%
+  str_remove("\\[.*\\]") %>% unique()
+
+node.sub <- subset_draws(s.samples, variable = c("mu_a_gl","mu_b_gl","sd_a_su","sd_a_su"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail"))
+#log odds intercept to prob 1/(1+exp(z)). 
+node.sub %>% summarise_draws(c("mean"))
+
+node.sub <- subset_draws(s.samples, variable = c("alpha"))
+#node.sub[,,sample(1:dim(node.sub)[3], 16)] %>% mcmc_trace() # two chain
+node.sub[,,sample(1:dim(node.sub)[3], 16)] %>% mcmc_trace() # one chain
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples, variable = c("b0","bA"))
+node.sub[,,sample(1:dim(node.sub)[3], 16)] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat) 
+
+node.sub <- subset_draws(s.samples, variable = #c("sp_v","sp_d","se_v","se_d","b1","b2","b3","b4","ab","w_nu","w_sd"))
+c("sp_v","se_v","bC","bLa","bH","bP","bE"))
+node.sub[] %>% mcmc_trace() # one chain
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail"))
+  
+node.sub <- subset_draws(s.samples, variable = "p")
+#node.sub[,,sample(1:dim(node.sub)[3], 16)] %>% mcmc_trace()
+node.sub[,,sample(1:dim(node.sub)[3], 36)] %>% mcmc_trace()
+#node.sub %>% mcmc_trace() # one chain
+node.sub[,sample(1:dim(node.sub)[2], 600)] %>% summarise_draws(c("median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples, variable = "silver_pp")
+node.sub <- subset_draws(s.samples, variable = "measured_pp")
+node.sub[,sample(1:dim(node.sub)[3], 36)] %>% mcmc_trace()
+#node.sub %>% mcmc_trace() # one chain
+node.sub[,,sample(1:dim(node.sub)[3], 600)] %>% summarise_draws(c("median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+```
+
+### Gather draws by individual 
+
+And create a df with median traits by su for plotting orders.
+
+```{r}
+
+# df_inddra <- s.samples %>%
+#   # too big for 3 chains:
+#   spread_draws(p[ind_id],p_vis[ind_id],silver[ind_id],silver_vis[ind_id],con_index_sc[ind_id],age_sc[ind_id], pec_index_sc[ind_id],eye_index_sc[ind_id])
+#   #spread_draws(silver[ind_id],silver_vis[ind_id],con_index_sc[ind_id],age_sc[ind_id], pec_index_sc[ind_id],eye_index_sc[ind_id])
+# 
+# df_inddra_mq <- df_inddra %>%
+#   median_qi() %>%
+#   left_join(df.sweel3 %>%
+#               distinct(ind_id,spat_unit,su,marine,sb,balance,sea_basin,length_sc))
+# saveRDS(df_inddra_mq, file = paste0(home,"/data/df_inddra_mq_",Sys.Date(),".RData"))
+df_inddra_mq <- readRDS(paste0(home,"/data/df_inddra_mq_2026-11-06.RData"))
+
+# get median and min and max of median length by su
+mt_su <- df_inddra_mq %>%
+  filter(silver == 1) %>%
+  left_join(df.sweel3 %>%
+              select(length,age,weight,ind_id,spat_unit)) %>%
+  summarise(ml = median(length, na.rm = TRUE),
+            al = median(age, na.rm = TRUE), 
+            wl = median(weight, na.rm = TRUE),
+            sdml = sd(length, na.rm = TRUE),
+            sdal = sd(age, na.rm = TRUE), 
+            sdwl = sd(weight, na.rm = TRUE),
+            n = n(),
+            .by = c(spat_unit,su))
+
+mm_su <- df_inddra_mq %>%
+  filter(silver == 1) %>%
+  left_join(df.sweel3 %>%
+              select(length,age,weight,ind_id)) %>%
+    summarise(mmin = min(length, na.rm= TRUE),
+              amin = min(age, na.rm= TRUE), 
+              wmin=  min(weight, na.rm= TRUE), 
+              mmax = max(length, na.rm= TRUE),
+              amax = max(age, na.rm= TRUE), 
+              wmax=  max(weight, na.rm= TRUE))
+
+mm_su <- df_inddra_mq %>%
+  filter(silver == 1) %>%
+  left_join(df.sweel3 %>%
+              select(length,age,weight,ind_id)) %>%
+    summarise(mmin = min(length, na.rm= TRUE),
+              amin = min(age, na.rm= TRUE), 
+              wmin=  min(weight, na.rm= TRUE), 
+              mmax = max(length, na.rm= TRUE),
+              amax = max(age, na.rm= TRUE), 
+              wmax=  max(weight, na.rm= TRUE))
+
+```
+### Model diagnostics
+
+#### Posterior predictive checks
+```{r}
+# visual vs measured classifier
+# compare means by spatial unit
+df_inddra_mq %>%
+  pivot_longer(cols=c(p,p_vis), values_to = "val", names_to = "type") %>%
+  mutate(probability = if_else(type == "p", "measured", "visual")) %>%
+  ggplot() +
+  geom_histogram(aes(val, fill = probability), position = "dodge",) 
+
+# draws of pp nodes 
+tmps <- as_draws(s.samples) %>%
+  spread_draws(visual_pp[ind_id],silver_pp[ind_id],silver[ind_id]) %>%
+  median_qi() %>%
+  left_join(df.sweel3 %>% select(su,spat_unit,ind_id,silver_vis,durif_stage), by = "ind_id")
+
+# Posterior predictions of the visual classifier
+visinds <- df.sweel3 %>% filter(!is.na(silver_vis)) %>% pull(ind_id)
+tmps %>%
+  filter(ind_id %in% visinds) %>%
+  filter(ind_id %in% visinds) %>%
+  summarise(acc = 1- mean(visual_pp - silver_vis, na.rm = TRUE))
+
+tmps %>%
+  filter(ind_id %in% visinds) %>%
+  summarise(mean_est_vis = mean(visual_pp, na.rm = TRUE), 
+            .by = spat_unit) %>%
+  left_join(df.sweel3 %>% summarise(obs_vis = mean(silver_vis, na.rm = TRUE), .by = spat_unit), by = "spat_unit") %>%
+  ggplot() +
+  geom_point(aes(obs_vis,mean_est_vis)) +
+  geom_abline()
+
+# Posterior predictions against the Durif Classifier
+perc_labs<- tmps %>%
+  left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length_sc)) %>%
+  filter(!is.na(durif_stage)) %>%
+  summarise(perc = round(mean(silver_pp)*100,1), n_silv= n(),.by = c(durif_stage)) %>%
+  mutate(DSI = fct_relevel(durif_stage,"MII","I","FII","FIII","FIV","FV")) 
+
+tmps %>%
+  left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length_sc)) %>%
+  filter(!is.na(durif_stage)) %>%
+  mutate(DSI = fct_relevel(durif_stage,"MII","I","FII","FIII","FIV","FV"),
+         silver = if_else(silver_pp==1,"silver","pre-silver")) %>%
+  ggplot()+
+  geom_bar(aes(x = DSI, fill = silver), position = "stack") +
+  #geom_errorbar
+  geom_text(data = perc_labs, aes(x = DSI, y = n_silv, label = perc),
+    vjust = -0.5, inherit.aes = FALSE )
+
+# tmps %>%
+#   left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length_sc)) %>%
+#   filter(!is.na(durif_stage)) %>%
+#   mutate(DSI = fct_relevel(durif_stage,"MII","I","FII","FIII","FIV","FV"),
+#          silver = if_else(silver_pp==1,"silver","pre-silver")) %>%
+#   ggplot()+
+#   geom_bar(aes(x = DSI, fill = factor(silver_vis)), position = "stack") 
+perc_labs2<- tmps %>%
+  left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length_sc)) %>%
+  filter(is.na(silver_vis),
+         !is.na(durif_stage)) %>% 
+  summarise(perc = round(mean(silver_pp)*100,1), n_silv= n(),.by = c(durif_stage)) %>%
+  mutate(DSI = fct_relevel(durif_stage,"MII","I","FII","FIII","FIV","FV")) 
+
+tmps %>%
+  left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length_sc)) %>%
+  filter(is.na(silver_vis),
+         !is.na(durif_stage)) %>%
+  mutate(DSI = fct_relevel(durif_stage,"MII","I","FII","FIII","FIV","FV"),
+         silver = if_else(silver_pp==1,"silver","pre-silver")) %>%
+  ggplot()+
+  geom_bar(aes(x = DSI, fill = factor(silver)), position = "stack") +
+  geom_text(data = perc_labs2, aes(x = DSI, y = n_silv, label = perc), vjust = -0.5, inherit.aes = FALSE    # Ignores the 'fill' aesthetic from the main ggplot() call
+  )
+  
+```
+
+
+```{r}
+tmps %>%
+  left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length_sc)) %>%
+  summarise(n = n(), ml = mean(length_sc), .by = c(durif_stage,visual_pp)) %>%
+  arrange(-n) 
+
+tmps %>%
+  left_join(df.sweel3 %>% select(durif_stage,ind_id,silver_vis,length)) %>%
+  summarise(n = n(), ml = mean(length), .by = c(silver_vis,silver_rep,visual_rep)) %>%
+  arrange(-n) 
+
+left_join(df_suinfo) %>%
+  ggplot() +
+  geom_point(aes(durif_stage,visual_rep)) 
+
+# plot densities of 0/1 
+tmps %>%
+  ggplot() +
+  geom_density(aes(visual_rep), color = "red") +
+  geom_density(data = df.sweel3, aes(silver_vis)) +
+  labs(title = "red is model") 
+
+tmps %>%
+  summarise(mean_est_vis = sum(visual_pp, na.rm = TRUE), .by = spat_unit) %>%
+  left_join(df.sweel3 %>% summarise(obs_vis = sum(silver_vis, na.rm = TRUE), .by = spat_unit), by = "spat_unit") %>%
+#  left_join(df_suinfo) %>%
+  ggplot() +
+  geom_point(aes(obs_vis,mean_est_vis, color = factor(balance))) +
+  geom_abline()
+
+# for the balancing by inroducing NAs model
+tmps2 <- df.sweel3 %>%
+  mutate(pre_silver_vis = case_when(visual_stage == "Blankål" ~ 1,
+                                visual_stage == "Halvblank ål" ~ NA,
+                                visual_stage %in% c("Gulål","Yngel","Juvenil") ~ 0,
+                                .default = NA)) %>%
+  select(silver_vis,pre_silver_vis,ind_id) %>%
+  left_join(as_draws(s.samples) %>%
+              spread_draws(silver[ind_id]) %>%
+              median_qi()) 
+tmps2 %>%
+  # select those that were set to NA before model
+  filter(is.na(pre_silver_vis) == !is.na(silver_vis)) %>%
+  summarise(n(), .by = c(silver,pre_silver_vis)) 
+9238/(5739+9283)
+2733/(4812+2733)
+
+
+# Durif classifier
+# tmpd <- as_draws(s.samples) %>%
+#   #subset_draws(variable = c("visual_rep")) %>%
+#   spread_draws(measured_rep[ind.id]) %>%
+#   median_qi() %>%
+#   left_join(df.sweel3 %>% select(su,spat_unit,ind.id), by = "ind.id") 
+# 
+# tmpd %>%
+#   summarise(mean_est_dur = mean(measured_rep, na.rm = TRUE), .by = spat_unit) %>%
+#   left_join(df.sweel3 %>% summarise(obs_dur = mean(silver_dur, na.rm = TRUE), .by = spat_unit), by = "spat_unit") 
+# 
+# tmpd %>%
+#   ggplot() +
+#   geom_density(aes(measured_rep), color = "red") +
+#   geom_density(data = df.sweel3, aes(silver_vis)) +
+#   labs(title = "red is model")
+#   ggplot() +
+#   geom_density(aes(measured_rep)) +
+#   geom_density(data = df.sweel3, aes(silver_dur))
+
+# Test
+# Disagreement rate between classifiers — the model's ability to reproduce the observed rate of V≠M is a direct check on Se/Sp estimation
+#Prevalence by population — check that simulated stage prevalence matches observed classifier prevalence within each population mb
+#Prevalence along the length gradient — bin individuals by length and compare observed vs simulated classifier rates, which checks the logistic curve f
+
+```
+
+
+#### Compare visual and durif with classifier
+
+```{r}
+# tmp4 <- s.samples %>%
+#   as_draws() %>%
+#   spread_draws(silver[ind_id],p[ind_id],p_vis[ind_id]) 
+# 
+# tmp4b <- tmp4 %>%
+#   group_by(ind_id) %>%
+#   median_qi() %>%
+#   left_join(df.sweel3 %>% select(silver_vis,visual_stage,durif_stage,ind_id,su,length,balance), by = "ind_id")
+
+# df_inddra_mq %>%
+#   ggplot(aes(length_sc,p)) +
+#   geom_point( alpha =0.1) +
+#   geom_smooth(method = "gam", formula = y ~ s(x, k = 3), show.legend = FALSE) +
+#   facet_wrap(~silver_vis)
+# tmp4b <- tmp4 %>%
+#   filter(silver == 1,
+#          balance == 1) %>%
+#   summarise(mean = mean(length),
+#             sd = sd(length), .by = su) %>%
+#   ungroup() %>%
+#   cbind(tmp4 %>%
+#           filter(visual_stage == "Blankål",
+#                  balance == 1) %>%
+#           summarise(meanv = mean(length),
+#                     sdv = sd(length), .by = su) %>%
+#           ungroup() %>%
+#           select(-su))
+
+df_inddra_mq_c <- df_inddra_mq %>%
+  left_join(df.sweel3 %>% select(length, ind_id)) %>%
+  filter(#p_vis > 0.9,
+         silver == 1,
+         #balance == 1
+         ) %>%
+  #summarise(mean = mean(length),
+  #          sd = sd(length), .by = su) %>%
+  ungroup() %>%
+  #mutate(source = "model_pvis") %>%
+  mutate(source = "model") %>%
+  # bind_rows(df_inddra_mq %>%
+  #             left_join(df.sweel3 %>% select(length, ind_id)) %>%
+  #             filter(silver == 1,
+  #                    balance == 1) %>%
+  #             #summarise(mean = mean(length),
+  #             #          sd = sd(length), .by = su) %>%
+  #             ungroup() %>%
+  #             mutate(source = "model_p")) %>%
+  bind_rows(df_inddra_mq %>%
+              left_join(df.sweel3 %>% select(length, ind_id,visual_stage)) %>%
+              filter(visual_stage == "Blankål",
+                     #balance == 1
+                     ) %>%
+              #summarise(mean = mean(length),
+              #          sd = sd(length), .by = su) %>%
+              ungroup() %>%
+              mutate(source = "visual")) %>%
+  bind_rows(df_inddra_mq %>%
+              left_join(df.sweel3 %>% select(length, ind_id,durif_stage)) %>%
+              filter(durif_stage %in% c("FIII","FIV","FV"),
+                     #balance == 1
+                     ) %>%
+              #summarise(mean = mean(length),
+              #          sd = sd(length), .by = su) %>%
+              ungroup() %>%
+              mutate(source = "Durif index"))
+
+
+# df_inddra_mq_c %>%
+#   expand_grid(length = seq(400, 1400, length.out = 300)) %>%
+#   mutate(y = dnorm(length, mean = mean, sd = sd)) %>%
+# #  filter(su %in% c(15)) %>%
+#   ggplot() +
+#   #geom_area(aes(length, y, fill = source), position = "identity", alpha = 0.4) +
+#   geom_line(aes(length, y,  color = source)) +
+#   facet_wrap(~su) +
+#   geom_vline(xintercept = mean(df.sweel3$length), color = "darkgrey") 
+df_inddra_mq_c %>%
+  ggplot() +
+  geom_boxplot(aes(length, y = source, color = source),
+               outlier.size = 0.5,
+               outlier.alpha = 0.5,
+               staple.linewidth = 0.5,
+               width = 0.5,
+               show.legend = FALSE) +
+  #scale_color_manual(values = discrete_cols) +
+  scale_color_manual(values = discrete_cols[c(1,3,4)]) +
+  facet_wrap(~spat_unit) +
+  labs(y = "Classifier", x = "Length [mm]") +
+  geom_vline(xintercept = mean(df.sweel3$length), color = "darkgrey") +
+  theme(panel.border = element_rect(fill = NA))
+  #scale_color_viridis_d(option="C")
+ggsave(paste0(home, "/figures/compare_classif.pdf"), width = 17, height = 14, units = "cm")
+
+# tmp5 %>%
+#   filter(silver == 1) %>%
+#   ggplot() +
+#   geom_density(aes(length)) +
+#   geom_vline(data = tmp5 %>% filter(silver == 1) %>% mutate(m = mean(length), .by = su), aes(xintercept = m)) +
+#   geom_density(data = tmp5 %>% filter(visual_stage == "Blankål"), aes(length), color = "red") +
+#   geom_vline(data = tmp5 %>% filter(visual_stage == "Blankål") %>% mutate(m = mean(length), .by = su), aes(xintercept = m), color = "red") +
+#   geom_density(data = tmp5 %>% filter(durif_stage %in% c("FIII","FIV","FV")), aes(length), color = "blue") +
+#   geom_vline(data = tmp5 %>% filter(durif_stage %in% c("FIII","FIV","FV")) %>% mutate(m = mean(length), .by = su), aes(xintercept = m), color = "blue") +
+#   facet_wrap(~su)
+
+# tmp4b %>%
+#   mutate(p_diff = p_vis - p) %>%
+#   filter(abs(p_diff) > 0.5) %>%
+#   #arrange(-p_diff)
+#   summarise(n(), .by = silver)
+  
+```
+
+
+### Silvering variables plot
+
+```{r}
+# correlation between alpha and log_b0 ?
+# s.samples %>%
+#   as_draws() %>%
+#   spread_draws(alpha[su], b0[su]) %>%
+#   median_qi() %>%
+#   ggplot(aes(y = alpha, x = b0, xmin = logb0.lower, xmax = logb0.upper, ymin = alpha.lower, ymax = alpha.upper)) +
+#   geom_pointinterval(orientation = "vertical", point_size = 0.8, linewidth = 0.5) +
+#   geom_pointinterval(orientation = "horizontal", point_size = 0.8, linewidth = 0.5) 
+
+grouplevel_ests <- s.samples %>%
+  as_draws() %>%
+  gather_draws(alpha[su],b0[su],bA[su]) %>%
+  left_join(df.sweel3 %>% distinct(su,spat_unit,sb,balance)) %>%
+  mutate(type = .variable,
+         Estimate = .value) %>%
+  rename(Parameter = .variable)
+
+hyper_ests <- s.samples %>%
+  as_draws() %>%
+  gather_draws(mu_a_gl, mu_bl_gl, mu_ba_gl) %>%
+  mutate(type = .variable,
+         Estimate = .value,
+         Parameter = case_when(.variable == "mu_a_gl" ~ "alpha",
+                              .variable == "mu_bl_gl" ~ "beta[l]",
+                              .variable == "mu_ba_gl" ~ "beta[a]"))
+
+poplevel_ests <- s.samples %>%
+  gather_draws(bC,bE,bLa,bP,bH[sb],se_v,sp_v) %>%
+  left_join(df.sweel3 %>% distinct(sb,sea_basin)) %>%
+  mutate(Parameter = case_when(.variable == "bLa" ~ "Latitude",
+                               .variable == "bA" ~ "Age",
+                               .variable == "bC" ~ "Cond. index",
+                               .variable == "bE" ~ "Eye index",
+                               .variable == "bP" ~ "Pec. fin index",
+                               .variable == "bH" ~ "Habitat",
+                               .variable == "se_v" ~ "Sensitivity",
+                               .variable == "sp_v" ~ "Specificity",
+                               .default = NA),
+         type = "fixed") %>%
+  rename(Estimate = .value)
+
+# function t parse math greek
+parse_some <- function(labels) {
+  parlabs = c("mu")
+  
+  lapply(labels, function(l) {
+    if (l %in% parlabs) {
+      parse(text = l)[[1]] 
+    } else {
+      as.character(l) # Keep as standard text character
+    }
+  })
+}
+
+# order_levels <- mt_su %>%
+#   arrange(-ml) %>%
+#   pull(spat_unit) %>%
+#   as.character()
+# 
+# ordere_levels <- c("alpha", order_levels)
+# 
+# # 2. Apply it directly to your data frame
+# level_ests_ordered <- level_ests %>%
+#   mutate(spat_unit = fct_relevel(as.character(su), ordered_levels))
+#   #%>% 
+#              fct_relevel("alpga", after = 0)) 
+pe1 <- grouplevel_ests %>%
+  ungroup() %>%
+  filter(balance == 1) %>%
+  distinct(Estimate, .keep_all = TRUE) %>%
+  mutate(Parameter = case_when(Parameter == "alpha" ~ "alpha",
+                               Parameter == "b0" ~ "beta[l]",
+                               Parameter == "bA" ~ "beta[a]"),
+         spat_unit = fct_relevel(as.factor(spat_unit),"mu")) %>%
+  ggplot() +
+  geom_boxplot(data = hyper_ests %>%
+               mutate(spat_unit = "mu"),
+               aes(x = Estimate, y = spat_unit), alpha = 0.8, color = "black",
+               outlier.size = 0.3,
+               outlier.alpha = 0.5,
+               staple.linewidth = 0.3) +
+  geom_boxplot(aes(x = Estimate, y = spat_unit), color = "gray",
+               outliers = FALSE,
+               #outlier.size = 0.3,
+               #outlier.alpha = 0.5,
+               staple.linewidth = 0.3) +
+  #geom_vline(xintercept = 0, color = "black", alpha = 0.3) +
+  scale_y_discrete(labels = parse_some) +
+  facet_wrap(~Parameter, labeller = label_parsed, scales = "free_x") +
+  #guides(color = FALSE)  +
+  labs(y = "Spatial unit") +
+  theme(panel.border = element_rect(fill = NA),
+        axis.title = element_blank())
+
+pe2 <- poplevel_ests %>%
+  ggplot() +
+  geom_boxplot(aes(x = Estimate, y = Parameter, color = sea_basin),
+               outliers = FALSE,
+               #outlier.size = 0.3,
+               #outlier.alpha = 0.5,
+               staple.linewidth = 0.3) +
+  geom_vline(xintercept = 0, color = "black", alpha = 0.3) +
+  scale_color_manual(values = discrete_cols[c(2,4)],
+                     breaks = c("OS","VH"),
+                     na.value = "grey"
+                     ) +
+  labs(color = "Sea basin") +
+  theme(panel.border = element_rect(fill = NA),
+        legend.position = c(0.9, 0.65),
+        legend.key.width = unit(0.3, "cm"),
+        legend.key.height = unit(0.3, "cm"),
+        legend.title = element_text(size = 9))
+
+pe1 / pe2 #+ plot_layout(widths = c(2,1))
+ggsave(paste0(home, "/figures/param_estimates.pdf"), width = 17, height = 13, units = "cm")
+```
+
+
+### logistic p ~ length
+
+Solve for z = 0 (i.e. when p = 0.5), which means that we want to get the observed length in the expression for $z$; 
+
+$0 = alpha[su] + b_{L,su} * length_sc + b_{A,su} * age_sc + b_{H,su} * habitat + b_{1,su} * age_sc + b_{1,su} * age_sc$
+
+Conditioned on mean age (age_sc = 0), this becomes:
+
+$L50_{su} = -alpha[su] / b_{0,su}$
+
+```{r}
+# Adding covariate effects to the L50
+# First make mean observed lat and inland/marine to each su
+df_suinfo <- df.sweel3 %>%
+  summarise(lat_scmean = mean(lat_sc), 
+            .by = su) %>%
+  left_join(df.sweel3 %>% distinct(su,habitat,sb,balance,spat_unit,sea_basin)) %>%
+              mutate(coast = if_else(habitat == 1, "coast","inland"))
+
+df_coef <- s.samples %>%
+  as_draws() %>%
+  spread_draws(alpha[su], b0[su], bA[su]) %>%
+  select(-.iteration,-.chain) %>%
+  left_join(df_suinfo %>% select(su,sb)) %>%
+  left_join(s.samples %>%
+              as_draws() %>%
+              spread_draws(bC,bH[sb],bE,bP,bLa), by = c("sb",".draw"))
+
+df_data <- df.sweel3 %>%
+  select(length_sc,ind_id,su,sb,habitat,lat_sc) %>%
+  left_join(df_inddra_mq) %>%
+  select(length_sc,ind_id,con_index_sc,age_sc,su,habitat,lat_sc,pec_index_sc,eye_index_sc)
+```
+
+#### conditional logistic curves
+```{r}
+# nsu <- length(unique(df.sweel3$su))
+# lengths <- c(seq(min(df.sweel3$length_sc), max(df.sweel3$length_sc), length.out = 100),0)
+# res_m <- vector("list", nsu)
+# for(j in 1:nsu){
+#   
+#   #dat_j <- df_data %>% filter(su == j)
+#   coef_j <- df_coef %>% filter(su == j)
+#   
+#   res_j <- lapply(lengths, function(l){
+#     
+#     # X_ind <- cbind(dat_j$age_sc, dat_j$con_index_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+#     # B_draws <- cbind(coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+#     z_unit <- coef_j$alpha + coef_j$b0*l
+#   
+#     z_mat <- as.vector(z_unit)  # n_draws x n_individuals
+#     
+#     p_mat      <- 1 / (1 + exp(-z_mat))
+#     #p_marginal <- rowMeans(p_mat) # average over individuals: n_draws vector
+#   
+#     data.frame(
+#       su        = j,
+#       length_sc = l,
+#       p_mean    = mean(p_mat),
+#       p_lo      = quantile(p_mat, 0.025),
+#       p_up      = quantile(p_mat, 0.975)
+#       )
+#     })
+#   
+#   res_m[[j]] <- bind_rows(res_j)
+# }
+# 
+# # by habitat and sea basin
+# plc <- bind_rows(res_m) %>%
+#   mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) +
+#            mean(df.sweel3$length, na.rm = TRUE)) %>% 
+#   left_join(df_suinfo) %>%
+#   filter(balance == 1) %>%
+#   ggplot() +
+#   geom_ribbon(aes(x = length, y = p_mean, ymin = p_lo, ymax = p_up,group = lat_scmean), alpha = 0.1, color = NA) +
+#   geom_line(aes(x = length, y = p_mean, group = lat_scmean)) +
+#   
+#   # geom_point(data = df_inddra_mq %>% 
+#   #              left_join(df.sweel3 %>% distinct(ind_id,silver_vis)) %>%
+#   #              left_join(df_suinfo %>% select(-sb)) %>%
+#   #                mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) +
+#   #          mean(df.sweel3$length, na.rm = TRUE)),
+#   #            aes(length, y = silver_vis, group = lat_scmean, color = lat_scmean, alpha = balance), 
+#   #            show.legend = FALSE, alpha = 0.3, shape = 124, size = 1.5) +
+#   #facet_wrap(~spat_unit) +
+#   scale_fill_viridis_c() +
+#   scale_color_viridis_c() 
+# ggsave(paste0(home, "/figures/L50_hab_basin.pdf"), width = 17, height = 14, units = "cm")
+# 
+# # by each spatial unit
+# bind_rows(res_m) %>%
+#   mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE)) %>%
+#   left_join(df_suinfo %>% select(-sb)) %>%
+#   ggplot() +
+#   geom_line(aes(length_sc, p_mean, color = sea_basin)) +
+#   geom_ribbon(aes(x = length_sc, y = p_mean, ymin = p_lo, ymax = p_up), alpha = 0.3, color = NA) +
+#   geom_point(data = df_inddra_mq %>% left_join(df.sweel3 %>% distinct(ind_id,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)),
+#   #            #%>%  filter(balance == "1"), 9å
+#               aes(x = length_sc, y = silver_vis, color = factor(balance))) +
+#   facet_wrap(~spat_unit)
+
+
+```
+
+#### length logistic curves
+```{r}
+res_l <- vector("list", nsu)
+# rm(pa,pl,pax,plx,pcx,pc,df.sweel,df.sweel2,euro_map,euro_map_proj)
+# gc()
+for(j in 1:nsu){
+  
+  dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+  
+  res_j <- lapply(lengths, function(l){
+    
+    X_ind <- cbind(dat_j$age_sc, dat_j$con_index_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+    B_draws <- cbind(coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+    z_unit <- coef_j$alpha + coef_j$b0*l
+  
+    z_mat <- B_draws %*% t(X_ind) + as.vector(z_unit)  # n_draws x n_individuals
+    
+    p_mat      <- 1 / (1 + exp(-z_mat))
+    p_marginal <- rowMeans(p_mat) # average over individuals: n_draws vector
+  
+    data.frame(
+      su        = j,
+      length_sc = l,
+      p_mean    = mean(p_marginal),
+      p_lo      = quantile(p_marginal, 0.025),
+      p_up      = quantile(p_marginal, 0.975)
+      )
+    })
+  
+  res_l[[j]] <- bind_rows(res_j)
+}
+
+# by habitat and sea basin
+bind_rows(res_l) %>%
+  mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) +
+           mean(df.sweel3$length, na.rm = TRUE)) %>% 
+  left_join(df_suinfo) %>%
+  ggplot() +
+  geom_line(aes(x = length, y = p_mean, group = lat_scmean, color = lat_scmean, alpha = balance)) +
+  geom_point(data = df_inddra_mq %>% 
+               left_join(df.sweel3 %>% distinct(ind_id,silver_vis)) %>%
+               left_join(df_suinfo %>% select(-sb)) %>%
+                 mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) +
+           mean(df.sweel3$length, na.rm = TRUE)),
+             aes(length, y = silver_vis, group = lat_scmean, color = lat_scmean, alpha = balance), 
+             show.legend = FALSE, alpha = 0.3, shape = 124, size = 1.5) +
+  facet_wrap(~sea_basin) +
+  scale_color_viridis_c()
+ggsave(paste0(home, "/figures/L50_hab_basin.pdf"), width = 17, height = 14, units = "cm")
+
+# by each spatial unit
+bind_rows(res_l) %>%
+  mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE)) %>% 
+  left_join(df_suinfo %>% select(-sb)) %>%
+  ggplot() +
+  geom_line(aes(length_sc, p_mean, color = sea_basin)) +
+  geom_ribbon(aes(x = length_sc, y = p_mean, ymin = p_lo, ymax = p_up), alpha = 0.3, color = NA) +
+  geom_point(data = df_inddra_mq %>% left_join(df.sweel3 %>% distinct(ind_id,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)),
+  #            #%>%  filter(balance == "1"), 9å
+              aes(x = length_sc, y = silver_vis, color = factor(balance))) +
+  facet_wrap(~spat_unit)
+
+```
+
+#### LX0 variation
+```{r}
+
+res_L50_90_10 <- lapply(1:nsu, function(j){
+  
+  dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+    
+  X_ind <- cbind(dat_j$age_sc, dat_j$con_index_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+  B_draws <- cbind(coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+  
+  # average covariates over individuals
+  covar_eff <- rowMeans(B_draws %*% t(X_ind)) # average over individuals: n_draws vector
+  
+  # covariate and intercept contribution
+  intercept_draw <- coef_j$alpha + covar_eff
+  
+  # L50: logit(0.5) = 0
+  L50_sc <- (0 - intercept_draw) / coef_j$b0
+  
+  # L90: logit(0.9) = log(0.9/0.1)
+  L90_sc <- (log(0.9/0.1) - intercept_draw) / coef_j$b0
+  
+  # L10: logit(0.1) = log(0.1/0.9)
+  L10_sc <- (log(0.1/0.9) - intercept_draw) / coef_j$b0
+
+  data.frame(
+    su  = j,
+    draw = 1:length(L50_sc),
+    L50 = L50_sc,
+    L90 = L90_sc,
+    L10 = L10_sc
+    )
+  
+  }) %>% bind_rows()
+
+res_L50_90_10_long <- res_L50_90_10 %>%
+  mutate(L50 = L50*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),
+         L90 = L90*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),
+         L10 = L10*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE)) %>% 
+  pivot_longer(cols = c(L50,L90,L10), names_to = "prob", values_to = "L") %>%
+  left_join(df_suinfo)
+
+res_L50_90_10_long %>%
+  filter(balance == 1) %>%
+  ggplot() +
+  geom_density(aes(L, fill = prob), color = NA, alpha= 0.5, show.legend = FALSE) +
+  facet_wrap(~spat_unit, scales = "free_y")
+
+```
+
+### logistic p ~ age
+
+#### conditional age logistic curves 
+```{r}
+# Adding covariate effects to the L50
+# First make mean observed lat and inland/marine to each su
+ages <- seq(min(df.sweel3$age_sc, na.rm = TRUE), max(df.sweel3$age_sc, na.rm = TRUE), length.out = 100)
+
+res_A <- vector("list", nsu)
+
+for(j in 1:nsu){
+  
+  #dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+  
+  res_j <- lapply(ages, function(a){
+    
+    X_ind <- rep(a, nrow(dat_j))   # age_sc fixed to a
+                  # dat_j$con_index_sc,
+                  # dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+    
+    B_draws <- cbind(coef_j$b0,coef_j$bA)
+    z_unit <- coef_j$alpha
+    
+    z_mat <- B_draws %*% t(X_ind) + as.vector(z_unit)  # n_draws x n_individuals
+  
+    p_mat      <- 1 / (1 + exp(-z_mat))
+    p_marginal <- rowMeans(p_mat) # average over individuals: n_draws vector
+  
+    data.frame(
+      su        = j,
+      age_sc    = a,
+      p_mean    = mean(p_marginal),
+      p_lo      = quantile(p_marginal, 0.025),
+      p_up      = quantile(p_marginal, 0.975)
+      )
+    })
+  
+  res_A[[j]] <- bind_rows(res_j)
+}
+
+# by habitat and sea basin
+bind_rows(res_A) %>%
+  #mutate(age = age_sc*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE)) %>% 
+  left_join(df_suinfo) %>%
+  ggplot() +
+  geom_line(aes(x = age_sc, y = p_mean, group = lat_scmean, color = lat_scmean, alpha = balance)) +
+  geom_point(data = df_inddra_mq %>% left_join(df.sweel3 %>% distinct(ind_id,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)), 
+             aes(age_sc, y = silver_vis, group = lat_scmean, color = lat_scmean, alpha = balance), show.legend = FALSE, alpha = 0.3, shape = 124, size = 1.5) +
+  facet_wrap(~sea_basin) +
+  scale_color_viridis_c()
+ggsave(paste0(home, "/figures/L50_hab_basin.pdf"), width = 18, height = 13, units = "cm")
+
+# by each spatial unit
+bind_rows(res_A) %>%
+  left_join(df_suinfo %>% select(-sb)) %>%
+  ggplot() +
+  geom_line(aes(age_sc, p_mean, color = sea_basin)) +
+  geom_ribbon(aes(x = age_sc, y = p_mean, ymin = p_lo, ymax = p_up), alpha = 0.3, color = NA) +
+  geom_point(data = df_inddra_mq %>% left_join(df.sweel3 %>% distinct(ind_id,length_sc,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)),
+  #            #%>%  filter(balance == "1"), 9å
+              aes(x = age_sc, y = silver_vis, color = factor(balance))) +
+  facet_wrap(~su)
+
+```
+
+#### marginalised age logistic curves 
+```{r}
+# Adding covariate effects to the L50
+# First make mean observed lat and inland/marine to each su
+df.sweel3 %>%
+  filter(age < 4) %>%
+  ggplot() +
+  geom_density(aes(length,color = factor(age)))
+#ages <- seq(min(df.sweel3$age_sc, na.rm = TRUE), max(df.sweel3$age_sc, na.rm = TRUE), length.out = 100)
+ages <- seq(-3, 7, length.out = 100)
+
+res_A <- vector("list", nsu)
+
+for(j in 1:nsu){
+  
+  dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+  
+  res_j <- lapply(ages, function(a){
+    
+    X_ind <- cbind(dat_j$length_sc,
+                   rep(a, nrow(dat_j)),   # age_sc fixed to a
+                   dat_j$con_index_sc,
+                   dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+    
+    B_draws <- cbind(coef_j$b0,coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+    z_unit <- coef_j$alpha
+    
+    z_mat <- B_draws %*% t(X_ind) + as.vector(z_unit)  # n_draws x n_individuals
+  
+    p_mat      <- 1 / (1 + exp(-z_mat))
+    p_marginal <- rowMeans(p_mat) # average over individuals: n_draws vector
+  
+    data.frame(
+      su        = j,
+      age_sc    = a,
+      p_mean    = mean(p_marginal),
+      p_lo      = quantile(p_marginal, 0.025),
+      p_up      = quantile(p_marginal, 0.975)
+      )
+    })
+  
+  res_A[[j]] <- bind_rows(res_j)
+}
+
+# by habitat and sea basin
+bind_rows(res_A) %>%
+  #mutate(age = age_sc*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE)) %>% 
+  left_join(df_suinfo) %>%
+  ggplot() +
+  geom_line(aes(x = age_sc, y = p_mean, group = lat_scmean, color = lat_scmean, alpha = balance)) +
+  geom_point(data = df_inddra_mq %>% left_join(df.sweel3 %>% distinct(ind_id,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)), 
+             aes(age_sc, y = silver_vis, group = lat_scmean, color = lat_scmean, alpha = balance), show.legend = FALSE, alpha = 0.3, shape = 124, size = 1.5) +
+  facet_wrap(~sea_basin) +
+  scale_color_viridis_c()
+ggsave(paste0(home, "/figures/L50_hab_basin.pdf"), width = 18, height = 13, units = "cm")
+
+# by each spatial unit
+bind_rows(res_A) %>%
+  left_join(df_suinfo %>% select(-sb)) %>%
+  ggplot() +
+  geom_line(aes(age_sc, p_mean, color = sea_basin)) +
+  geom_ribbon(aes(x = age_sc, y = p_mean, ymin = p_lo, ymax = p_up), alpha = 0.3, color = NA) +
+  geom_point(data = df_inddra_mq %>% left_join(df.sweel3 %>% distinct(ind_id,age_sc,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)),
+  #            #%>%  filter(balance == "1"), 9å
+              aes(x = age_sc, y = silver_vis, color = factor(balance))) +
+  facet_wrap(~su)
+
+```
+
+
+#### AX0 variation
+```{r}
+
+res_A50_90_10 <- lapply(1:nsu, function(j){
+  
+  dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+    
+  # X_ind <- cbind(dat_j$age_sc, dat_j$con_index_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+  # B_draws <- cbind(coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+  X_ind <- cbind(dat_j$length_sc, dat_j$con_index_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+  B_draws <- cbind(coef_j$b0, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+  
+  # average covariates over individuals
+  covar_eff <- rowMeans(B_draws %*% t(X_ind)) # average over individuals: n_draws vector
+  
+  # covariate and intercept contribution
+  intercept_draw <- coef_j$alpha + covar_eff
+  
+  # L50: logit(0.5) = 0
+  A50_sc <- (0 - intercept_draw) / exp(coef_j$bA)
+  
+  # L90: logit(0.9) = log(0.9/0.1)
+  A90_sc <- (log(0.9/0.1) - intercept_draw) / exp(coef_j$bA)
+
+   # L10: logit(0.1) = log(0.1/0.9)
+  A10_sc <- (log(0.1/0.9) - intercept_draw) / exp(coef_j$bA)
+
+  data.frame(
+    su  = j,
+    draw = 1:length(A50_sc),
+    A50 = A50_sc,
+    A90 = A90_sc,
+    A10 = A10_sc
+    )
+  
+  }) %>% bind_rows()
+
+res_A50_90_10 %>%
+  mutate(A50 = A50*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+         A90 = A90*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+         A10 = A10*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE)) %>% 
+  pivot_longer(cols = c(A50,A90,A10), names_to = "prob", values_to = "L") %>%
+  left_join(df_suinfo) %>%
+  filter(balance == 1) %>%
+  ggplot() +
+  geom_density(aes(L, fill = prob), color = NA, alpha= 0.3, show.legend = FALSE) +
+  facet_wrap(~su, scales = "free_y")
+```
+
+### logistic p ~ weight
+
+#### condition logistic curves
+
+```{r}
+# Adding covariate effects to the L50
+# First make mean observed lat and inland/marine to each su
+quantile(df.sweel3$con_index_sc, 0.9999,na.rm = TRUE)
+cons <- seq(min(df.sweel3$con_index_sc, na.rm = TRUE), quantile(df.sweel3$con_index_sc, 0.9999,na.rm = TRUE), length.out = 100)
+res_c <- vector("list", nsu)
+
+for(j in 1:nsu){
+  
+  dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+  
+  res_j <- lapply(cons, function(c){
+    
+    X_ind <- cbind(dat_j$length_sc,dat_j$age_sc,
+                   rep(c, nrow(dat_j)),   # con_index_sc fixed to c
+                   dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+    
+    B_draws <- cbind(coef_j$b0,coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+    #z_unit <- coef_j$alpha + coef_j$b0)*l
+    #z_unit <- coef_j$alpha + coef_j$b0 * dat_j$length_sc  # vector, one per individual
+    z_unit <- coef_j$alpha
+    
+    z_mat <- B_draws %*% t(X_ind) + as.vector(z_unit)  # n_draws x n_individuals
+  
+    p_mat      <- 1 / (1 + exp(-z_mat))
+    p_marginal <- rowMeans(p_mat) # average over individuals: n_draws vector
+  
+    data.frame(
+      su        = j,
+      con_index_sc = c,
+      p_mean    = mean(p_marginal),
+      p_lo      = quantile(p_marginal, 0.025),
+      p_up      = quantile(p_marginal, 0.975)
+      )
+    })
+  
+  res_c[[j]] <- bind_rows(res_j)
+}
+
+# by habitat and sea basin
+bind_rows(res_c) %>%
+  left_join(df_suinfo) %>%
+  mutate(con_index = con_index_sc*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE)) %>%
+  ggplot() +
+  geom_line(aes(x = con_index, y = p_mean, group = lat_scmean, color = lat_scmean, alpha = factor(balance))) +
+  #geom_point(data = dfs %>% left_join(df.sweel3 %>% distinct(ind_id,length_sc,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)), aes(length, y = silver, group = lat_scmean, color = lat_scmean, alpha = balance), show.legend = FALSE, alpha = 0.3, shape = 124, size = 1.5) +
+  facet_wrap(~sea_basin, scales = "free_x") +
+  scale_color_viridis_c()
+ggsave(paste0(home, "/figures/w50_hab_basin.pdf"), width = 18, height = 13, units = "cm")
+
+# by each spatial unit
+# bind_rows(res_c) %>%
+#   #mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE)) %>% 
+#   left_join(df_suinfo %>% select(-sb)) %>%
+#   #filter(balance == "1") %>%
+#   ggplot() +
+#   geom_line(aes(length_sc, p_mean, color = sea_basin)) +
+#   geom_ribbon(aes(x = length_sc, y = p_mean, ymin = p_lo, ymax = p_up), alpha = 0.3, color = NA) +
+#   #, group = spat_unit), fill = factor(balance)), alpha = 0.5, color = NA) + 
+# #geom_point(data = df.sweel3, aes(length, y = silver_vis)) +
+#   geom_point(data = dfs %>% left_join(df.sweel3 %>% distinct(ind_id,length_sc,silver_vis)) %>% left_join(df_suinfo %>% select(-sb)),
+#   #            #%>%  filter(balance == "1"), 9å
+#               aes(x = length_sc, y = silver_vis, color = factor(balance))) +
+#   facet_wrap(~su)
+
+```
+
+#### CX0 variation
+```{r}
+res_C50_90_10 <- lapply(1:nsu, function(j){
+  
+  dat_j <- df_data %>% filter(su == j)
+  coef_j <- df_coef %>% filter(su == j)
+    
+  # X_ind <- cbind(dat_j$age_sc, dat_j$con_index_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+  # B_draws <- cbind(coef_j$bA, coef_j$bC, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+  X_ind <- cbind(dat_j$length_sc, dat_j$age_sc, dat_j$eye_index_sc, dat_j$pec_index_sc, dat_j$habitat, dat_j$lat_sc)
+  B_draws <- cbind(coef_j$b0, coef_j$bA, coef_j$bE, coef_j$bP, coef_j$bH, coef_j$bLa)
+  
+  # average covariates over individuals
+  covar_eff <- rowMeans(B_draws %*% t(X_ind)) # average over individuals: n_draws vector
+  
+  # covariate and intercept contribution
+  intercept_draw <- coef_j$alpha + covar_eff
+  
+  # L50: logit(0.5) = 0
+  C50_sc <- (0 - intercept_draw) / exp(coef_j$bC)
+  
+  # L90: logit(0.9) = log(0.9/0.1)
+  C90_sc <- (log(0.9/0.1) - intercept_draw) / exp(coef_j$bC)
+  
+  # L10: logit(0.9) = log(0.9/0.1)
+  C10_sc <- (log(0.1/0.9) - intercept_draw) / exp(coef_j$bC)
+
+  data.frame(
+    su  = j,
+    draw = 1:length(C50_sc),
+    C50 = C50_sc,
+    C90 = C90_sc,
+    C10 = C10_sc
+    )
+  
+  }) %>% bind_rows()
+
+res_C50_90_10 %>%
+  mutate(C50 = C50*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+         C90 = C90*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+         C10 = C10*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE)) %>% 
+  pivot_longer(cols = c(C50,C90,C10), names_to = "prob", values_to = "L") %>%
+  left_join(df_suinfo) %>%
+  filter(balance == 1) %>%
+  ggplot() +
+  geom_density(aes(L, fill = prob), color = NA, alpha= 0.5, show.legend = FALSE) +
+  facet_wrap(~su, scales = "free_y")
+
+```
+
+### Combine propability curves
+```{r}
+bind_rows(res_l) %>%
+  rename(val = length_sc) %>%
+  mutate(trait = "length") %>%
+  bind_rows(bind_rows(res_A) %>%
+              rename(val = age_sc) %>%
+              mutate(trait = "age")) %>%
+  bind_rows(bind_rows(res_c) %>%
+              rename(val = con_index_sc) %>%
+              mutate(trait = "con")) %>%
+  left_join(df_suinfo) %>%
+  filter(habitat == 0) %>%
+  ggplot() +
+  geom_line(aes(x = val, y = p_mean, group = lat_scmean, 
+                color = lat_scmean, alpha = balance)) + 
+  facet_wrap(~trait, scales = "free",nrow = 1) +
+  guides(alpha = FALSE)  
+    
+prob_trait <- res_L50_90_10 %>%
+  mutate(L50 = L50*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),
+         L90 = L90*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),
+         L10 = L10*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),) %>% 
+  pivot_longer(cols = c(L50,L90,L10), names_to = "prob", values_to = "val") %>%
+  mutate(trait = "length") %>%
+  bind_rows(res_A50_90_10 %>%
+              mutate(A50 = A50*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+                     A90 = A90*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+                     A10 = A10*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE)) %>%
+              pivot_longer(cols = c(A50,A90,A10), names_to = "prob", values_to = "val") %>%
+              mutate(trait = "age")) %>%
+  bind_rows(res_C50_90_10 %>%
+              mutate(C50 = C50*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+                     C90 = C90*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+                     C10 = C10*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE)) %>% 
+              pivot_longer(cols = c(C50,C90,C10), names_to = "prob", values_to = "val") %>% 
+              mutate(trait = "condition")) 
+
+prob_trait %>%
+  #filter(su %in% c(1,4,13,54,60,61,23,43)) %>%
+  ggplot() +
+  geom_density(aes(val, fill = prob, group =su), color = NA, alpha= 0.3, show.legend = FALSE) +
+  facet_wrap(~prob, ncol = 2, scales = "free")
+```
+
+
+### Traits at probability estimates table
+
+Make a list of posterior predicted TraitXX with CIsby SU. 
+
+```{r}
+# the trait at probabilities 
+prob_trait %>%
+df_traitprobs <- res_L50_90_10 %>%
+  mutate(L50 = L50*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),
+         L90 = L90*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE),
+         L10 = L10*sd(df.sweel3$length, na.rm = TRUE) + mean(df.sweel3$length, na.rm = TRUE)) %>%
+  group_by(su) %>%
+  median_qi() %>%
+  rename(L50_qi25 = L10.lower,
+         L10_qi25 = L50.lower,
+         L90_qi25 = L90.lower,
+         L10_qi975 = L10.upper,
+         L50_qi975 = L50.upper,
+         L90_qi975 = L90.upper) %>%
+  bind_cols(res_A50_90_10 %>%
+              mutate(A50 = A50*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+                     A90 = A90*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+                     A10 = A10*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE)) %>%
+  group_by(su) %>%
+  median_qi() %>%
+  rename(A50_qi25 = A10.lower,
+         A10_qi25 = A50.lower,
+         A90_qi25 = A90.lower,
+         A10_qi975 = A10.upper,
+         A50_qi975 = A50.upper,
+         A90_qi975 = A90.upper)) %>%
+  bind_cols(res_C50_90_10 %>%
+              mutate(C50 = C50*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+                     C90 = C90*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+                     C10 = C10*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE)) %>%
+  group_by(su) %>%
+  median_qi() %>%
+  rename(C50_qi25 = C10.lower,
+         C10_qi25 = C50.lower,
+         C90_qi25 = C90.lower,
+         C10_qi975 = C10.upper,
+         C50_qi975 = C50.upper,
+         C90_qi975 = C90.upper)) %>%
+  left_join(df.sweel3 %>% distinct(spat_unit,su), join_by(su...1 == su)) %>%
+  select(spat_unit,ends_with(c("10","50","90","mean", "sd", "med", "qi25", "qi975"))) %>%
+  mutate(across(where(is.numeric), ~ round(.x))) %>%
+  arrange(desc(spat_unit))
+
+write_csv(df_traitprobs, paste0(home,"/figures/trait_probs",Sys.Date(),".csv"))
+```
+
+### Combined 10/50/90 plots
+
+```{r, cache = FALSE}
+#plx <- 
+  res_L50_90_10_long %>%
+  filter(spat_unit %in% c(df_inddra_mq %>% 
+                            filter(silver == 1) %>% 
+                            distinct(spat_unit) %>% pull()),
+         balance == 1) %>%
+  ggplot(aes(x = L, y = factor(spat_unit))) + 
+  geom_density_ridges(aes(fill = prob),
+                    color = NA, show.legend = FALSE, alpha = 0.8) +
+  geom_density_ridges(data = df_inddra_mq %>% filter(silver == 1, 
+                                              balance == 1) %>%
+               left_join(df.sweel3 %>% select(length,ind_id)),
+               aes(x = length, y = factor(spat_unit)), 
+               alpha = 0.3,
+               fill = "darkgrey",
+               color = NA) +
+  geom_ridgeline(data = bind_rows(res_m) %>%
+                   mutate(length = length_sc*sd(df.sweel3$length, na.rm = TRUE) +
+                            mean(df.sweel3$length, na.rm = TRUE)) %>% 
+                   left_join(df_suinfo) %>%
+                   filter(balance == 1) %>%
+                   rename(L = length) %>%
+                   filter(p_mean > 0.001, p_mean < 0.999),
+                 aes(x = L,
+                     y = spat_unit, 
+                     height = p_mean * 0.9),
+                 fill = NA,
+                 color = "darkgrey",
+                 linewidth = 0.2
+    ) +
+  scale_fill_manual(values = discrete_cols[c(1,2,4)]) +
+  labs(y = "Spatial unit", x = "Length [mm]") +
+  xlim(300,NA)
+```
+
+
+```{r, cache = FALSE}
+# Condition
+pcx <- res_C50_90_10 %>%
+  mutate(C50 = C50*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+         C90 = C90*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE),
+         C10 = C10*sd(df.sweel3$con_index, na.rm = TRUE) + mean(df.sweel3$con_index, na.rm = TRUE)) %>% 
+  pivot_longer(cols = c(C50,C90,C10), names_to = "prob", values_to = "C") %>%
+  left_join(df_suinfo) %>%
+  filter(spat_unit %in% c(df_inddra_mq %>% 
+                            filter(silver == 1) %>% 
+                            distinct(spat_unit) %>% pull()),
+         balance == 1) %>%
+  ggplot(aes(x = C, y = factor(spat_unit))) + 
+  geom_density_ridges(aes(fill = prob),
+                    color = NA, show.legend = FALSE, alpha = 0.6) +
+  geom_density_ridges(data = df_inddra_mq %>% filter(silver == 1, 
+                                              balance == 1) %>%
+               left_join(df.sweel3 %>% select(con_index,ind_id)),
+               aes(x = con_index, y = factor(spat_unit)), 
+               alpha = 0.3,
+               fill = "darkgrey",
+               color = NA) +
+  #scale_fill_manual(values = discrete_cols[c(1,2,4)]) +
+  labs(y = "Spatial unit", x = "Condition index") +
+  xlim(0.4,1.7)
+
+# Age
+pax <- res_A50_90_10 %>%
+  mutate(A50 = A50*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+         A90 = A90*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE),
+         A10 = A10*sd(df.sweel3$age, na.rm = TRUE) + mean(df.sweel3$age, na.rm = TRUE)) %>% 
+  pivot_longer(cols = c(A50,A90,A10), names_to = "prob", values_to = "A") %>%
+  left_join(df_suinfo) %>%
+  filter(spat_unit %in% c(df_inddra_mq %>% 
+                            filter(silver == 1) %>% 
+                            distinct(spat_unit) %>% pull()),
+         balance == 1) %>%
+  ggplot(aes(x = A, y = factor(spat_unit))) + 
+  geom_density_ridges(aes(fill = prob),
+                    color = NA, show.legend = FALSE, alpha = 0.5) +
+  geom_density_ridges(data = df_inddra_mq %>% filter(silver == 1, 
+                                              balance == 1) %>%
+               left_join(df.sweel3 %>% select(age,ind_id)),
+               aes(x = age, y = factor(spat_unit)), 
+               alpha = 0.3,
+               fill = NA,
+               color = "darkgrey",
+               color = NA) +
+  scale_fill_manual(values = discrete_cols[c(1,2,4)]) +
+  labs(y = "Spatial unit", x = "Age [years]") +
+  xlim(-10,NA)
+
+plc+plc+plc + plx+pcx+pax + plot_layout( heights = c(1, 3), nrow = 2)
+ggsave(paste0(home, "/figures/traitprobs.pdf"), width = 17,
+       height = 14, units = "cm")
+
+```
+
+### Combine by-SU plots
+```{r}
+# indiviudally
+# pl3 <- pl+ pl2 + plot_layout(guides = "collect")
+# ggsave(paste0(home, "/figures/meanlength.pdf"), width = 17, height = 14, units = "cm")
+# pa3 <- pa + pa2 + plot_layout(guides = "collect")
+# ggsave(paste0(home, "/figures/meanage.pdf"), width = 17, height = 14, units = "cm")
+# pw3 <- pw + pw2 + plot_layout(guides = "collect")
+# ggsave(paste0(home, "/figures/meanweight.pdf"), width = 17, height = 14, units = "cm")
+```
+
+
+
+
+
+```{r}
+tmpab <- 
+  subset_draws(as_draws(s.samples), variable = c("ab")) %>%
+  summarise_draws(c("mean","sd")) %>%
+  mutate(variable = case_when(variable == "ab[1]" ~ "a",
+                              variable == "ab[2]" ~ "b")) %>%
+  pivot_wider(names_from = variable, values_from = c(mean,sd))
+                           
+df.sweel3 %>%
+  select(length,weight,su) %>%
+  drop_na(length,weight) %>%
+  bind_cols(tmpab) %>%
+  mutate(logweight_mu = mean_a + mean_b*log(length),
+         le_cren = weight / exp(logweight_mu)) %>%
+  filter(le_cren < 0.001) %>%
+  ggplot() +
+  #geom_point(aes(length, weight))
+  geom_density(aes(le_cren
+                  ))
+```
+
+## Silvering mean lht model
+
+### Define data
+
+REMEMBER THAT model1_su is not Equal to model2_su
+```{r}
+#df_inddra_mq <- readRDS(paste0(home,"/data/df_inddra_mq_2026-11-06.RData"))
+# get the ind_id:s classified as silvers by the logistic model
+silvs <- df_inddra_mq %>% 
+  filter(silver == 1) %>% pull(ind_id)
+
+df.sweel4 <- df.sweel3 %>%
+  filter(ind_id %in% silvs) %>%
+  mutate(su = as.integer(factor(spat_unit)),
+         area_sc = (up_area - mean(up_area, na.rm = TRUE)) / sd(up_area, na.rm = TRUE),
+         area_sc = if_else(is.na(area_sc), 0, area_sc)) %>%
+  left_join(df_inddra_mq %>% select(age_sc,ind_id) %>% rename(age_est = age_sc) %>%
+              mutate(age_est = age_est*sd(df.sweel3$age, na.rm = TRUE) +
+           mean(df.sweel3$age, na.rm = TRUE)))
+
+# the haros wthout eel obs.
+unobs_haros <- readRDS(paste0(home,"/R/prep_data/haro_polygons.rds")) %>%
+  st_centroid() %>%
+  st_transform(crs = 4326) %>%
+  bind_cols(st_coordinates(.)) %>%
+  st_drop_geometry() %>%
+  select(haro, lat = Y) %>%
+  mutate(lat_sc = (lat - mean(df.sweel3$lat, na.rm = TRUE)) / sd(df.sweel3$lat, na.rm = TRUE)) %>%
+  filter(!haro %in% unique(df.sweel4$haro))
+
+```
+
+### Plot traits of silvers
+```{r}
+df.sweel4 %>%
+  ggplot() +
+  geom_histogram(aes(length)) +
+df.sweel4 %>%
+  ggplot() +
+  geom_histogram(aes(weight)) +
+df.sweel4 %>%
+  ggplot() +
+  geom_histogram(aes(age_est))+
+geom_histogram(aes(age), fill = "red", alpha = 0.2)
+```
+
+### Source models / Load samples
+```{r, cache = FALSE}
+# Load samples
+sweelsilvtraits.samples <- readRDS(paste0(home,"/data/samples/sweelsilvtrait.samples_2026-11-09.RData"))
+sweelsilvtraits.samples$WAIC
+# 1076168
+s.samples2 <- sweelsilvtraits.samples$samples %>% as_draws()
+
+# # Or source model code and mcmc (load libs and data)
+# t <- Sys.time()
+# source(file = paste0(home,"/models_eel/model_sweel_silvertraits_ms.R"))
+# Sys.time() - t # approx 10 minutes
+
+```
+
+### Traces, ess, and ‘potential scale reduction factor’
+
+Variables "s.sig","Ustar","U","mu.a.gl","sd.a.gl","alpha","bs","bt")
+```{r, cache = FALSE}
+variables(s.samples2) %>%
+  str_remove("\\[.*\\]") %>% unique()
+
+# single nodes
+node.sub <- subset_draws(s.samples2, variable = c(
+  "bar_a","bar_l","bar_w","bla_a","bla_l","bla_w",
+  "log_mu_siga","log_mu_sigl","log_mu_sigw",
+  "mua_gl","mul_gl","muw_gl",
+  "sig_sigl_raw", "sig_sigw_raw","sig_siga_raw",
+  "sigl_gl_raw","sigw_gl_raw","sigl_gl_raw"
+  ))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% 
+  arrange(-rhat)
+
+# group alphas
+node.sub <- subset_draws(s.samples2, variable = c("alpha_l"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples2, variable = c("alpha_w"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples2, variable = c("alpha_a"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+# group sd:s
+node.sub <- subset_draws(s.samples2, variable = c("sigl_su"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples2, variable = c("sigw_su"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples2, variable = c("siga_su"))
+node.sub[] %>% mcmc_trace() 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+node.sub <- subset_draws(s.samples2, variable = c("alphaa_pred_su",   "alphal_pred_su",   "alphaw_pred_su","sigl_pred_su","siga_pred_su","sigw_pred_su")) 
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% arrange(-rhat)
+
+
+```
+
+
+### LHT estimates table
+
+Make a list of posterior predicted LHT and sd of LHT by SU. 
+
+#### predictions to HAROs without data   
+
+```{r}
+node.sub <- subset_draws(s.samples2, variable = c("mul_pred_su","muw_pred_su","mua_pred_su"))
+node.sub %>% summarise_draws(c("mean","median","sd","rhat","ess_bulk","ess_tail")) %>% 
+  arrange(-rhat) 
+
+lht_unobs_ests <- s.samples2 %>%
+  spread_draws(mul_pred_su[su],muw_pred_su[su],mua_pred_su[su],
+               sigl_pred_su[su],sigw_pred_su[su],siga_pred_su[su]) %>%
+  median_qi() %>%
+  mutate(meanlength = round(exp(mul_pred_su + sigl_pred_su^2/2)),
+         meanage = round(exp(mua_pred_su + siga_pred_su^2/2)),
+         meanweight = round(exp(muw_pred_su + sigw_pred_su^2/2)),
+         sdlength = NA,
+         sdage =  NA,
+         sdweight = NA) %>%
+  left_join(unobs_haros %>% mutate(su = row_number())) %>%
+  select(haro, meanlength, meanage, meanweight) %>%
+  rename(spat_unit = haro) %>%
+  mutate(nobs = 0)
+```
+
+```{r}
+# pp LHTS
+lht_ests_draws <- s.samples2 %>%
+  spread_draws(alpha_l[su],bla_l,bar_l,
+               alpha_w[su],bla_w,bar_w,
+               alpha_a[su],bla_a,bar_a,
+               sigl_su[su],sigw_su[su],siga_su[su]) %>% 
+  left_join(df.sweel4 %>% summarise(mlat = mean(lat_sc),
+                                    area_sc = mean(area_sc),
+                                    nobs = n(),
+                                    .by = c(spat_unit,su))) %>%
+  mutate(log_length = alpha_l + bla_l*mlat + bar_l*area_sc,
+         log_age = alpha_a + bla_a*mlat + bar_a*area_sc,
+         log_weight = alpha_w + bla_w*mlat + bar_w*area_sc,
+         meanlength = round(exp(log_length + (sigl_su^2) / 2)),
+         meanage = round(exp(log_age + (siga_su^2) / 2),2),
+         meanweight = round(exp(log_weight + (sigw_su^2) / 2)),
+         sdlength = round(meanlength * sqrt(exp(sigl_su^2) - 1),2),
+         sdage = round(meanage * sqrt(exp(siga_su^2) - 1),2),
+         sdweight = round(meanweight * sqrt(exp(sigw_su^2) - 1),2))
+
+
+lht_ests <- lht_ests_draws %>%
+  group_by(spat_unit) %>%
+  summarise(across(c(meanlength,sdlength,meanage,sdage,meanweight,sdweight,nobs), median)) %>%
+  bind_rows(lht_unobs_ests) %>%
+  mutate(across(c(sdlength,sdweight), ~ sprintf("%.2f", .x))) %>%
+  mutate(spat_unit = factor(str_remove_all(as.character(spat_unit), "21200"))) %>%
+  rename(spatialunit = spat_unit) %>%
+  arrange()
+  
+
+write_csv(lht_ests, paste0(home, "/figures/sweel_trait_ests_",Sys.Date(),".csv"))
+read_csv(paste0(home, "/figures/sweel_trait_ests_2026-11-09.csv"))
+```
+
+### plot length intercepts
+
+```{r}
+s.samples2 %>%
+  as_draws() %>%
+  gather_draws(alpha_l[su]) %>%
+  ggplot() +
+  geom_boxplot(aes(exp(.value), y = factor(su)),
+               outlier.color = "grey",
+               outliers = FALSE) +
+  geom_boxplot(data = df.sweel4 %>% select(length, su), 
+               aes(length, factor(su)),
+               alpha = 0.1,
+               outlier.color = "grey",
+               outlier.size = 0.5,
+               color = "grey") +
+ geom_text(data = df.sweel4 %>% select(length, su) 
+           %>% summarise(n = n(), .by = su),
+            aes(x = Inf, y = su, label = paste0("n = ", n)),
+            hjust = 1, vjust = -0.2, size = 3, color = "darkgrey") 
+
+ggplot() +
+  geom_density_ridges(data = df_inddra_mq %>% filter(silver == 1) %>%
+                 left_join(df.sweel3 %>% select(length,ind_id)),
+               aes(x = length, y = factor(spat_unit)),
+               fill = "darkgrey", color = NA, alpha = 0.3) +
+  geom_density_ridges(data = s.samples2 %>%
+                        spread_draws(alpha_l[su],bla_l) %>%
+                        left_join(df.sweel4 %>% summarise(mlat = mean(lat_sc), .by = c(spat_unit,su))),
+                      aes(exp(alpha_l+bla_l*mlat), factor(spat_unit)), color = NA, fill= "darkred", alpha = 0.5) +  
+    scale_fill_manual(values = discrete_cols[c(1,2,4)]) +
+  labs(y = "Spatial unit", x = "Length [mm]")
+
+```
+
+### plot weight intercepts
+```{r}
+s.samples2 %>%
+  as_draws() %>%
+  gather_draws(alpha_w[su]) %>%
+  ggplot() +
+  geom_boxplot(aes(exp(.value), y = factor(su)),
+               outlier.color = "grey",
+               outliers = FALSE) +
+  geom_boxplot(data = df.sweel4 %>% select(weight, su), 
+               aes(weight, factor(su)),
+               alpha = 0.1,
+               outlier.color = "grey",
+               outlier.size = 0.5,
+               color = "grey") +
+ geom_text(data = df.sweel4 %>% select(length, su) 
+           %>% summarise(n = n(), .by = su),
+            aes(x = Inf, y = su, label = paste0("n = ", n)),
+            hjust = 1, vjust = -0.2, size = 3, color = "darkgrey") 
+ggplot() +
+  geom_density_ridges(data = df_inddra_mq %>% filter(silver == 1) %>%
+                 left_join(df.sweel3 %>% select(weight,ind_id)),
+               aes(x = weight, y = factor(spat_unit)),
+               fill = "darkgrey", color = NA,alpha = 0.3) +
+  geom_density_ridges(data = s.samples2 %>%
+                        spread_draws(alpha_w[su],bla_w) %>%
+                        left_join(df.sweel4 %>% summarise(mlat = mean(lat_sc), .by = c(spat_unit,su))),
+                      aes(exp(alpha_w+bla_w*mlat), factor(spat_unit)), color = NA, fill= "darkred", alpha = 0.5) +  
+    scale_fill_manual(values = discrete_cols[c(1,2,4)]) +
+  labs(y = "Spatial unit", x = "Weight [g]") 
+```
+
+### plot age intercepts
+```{r}
+s.samples2 %>%
+  as_draws() %>%
+  gather_draws(alpha_a[su]) %>%
+  ggplot() +
+  geom_boxplot(aes(exp(.value), y = factor(su)),
+               outlier.color = "grey",
+               outliers = FALSE) +
+  geom_boxplot(data = df.sweel4 %>% select(age, su), 
+               aes(age, factor(su)),
+               alpha = 0.1,
+               outlier.color = "grey",
+               outlier.size = 0.5,
+               color = "grey") +
+ geom_text(data = df.sweel4 %>% select(age, su) 
+           %>% summarise(n = n(), .by = su),
+            aes(x = Inf, y = su, label = paste0("n = ", n)),
+            hjust = 1, vjust = -0.2, size = 3, color = "darkgrey") 
+ggplot() +
+  geom_density_ridges(data = df_inddra_mq %>% filter(silver == 1) %>%
+                 left_join(df.sweel3 %>% select(age,ind_id)),
+               aes(x = age, y = factor(spat_unit)),
+               fill = "darkgrey", color = NA,alpha = 0.3) +
+  geom_density_ridges(data = s.samples2 %>%
+                        spread_draws(alpha_a[su],bla_a) %>%
+                        left_join(df.sweel4 %>% summarise(mlat = mean(lat_sc), .by = c(spat_unit,su))),
+                      aes(exp(alpha_a+bla_a*mlat), factor(spat_unit)), color = NA, fill= "darkred", alpha = 0.5) +  
+    scale_fill_manual(values = discrete_cols[c(1,2,4)]) +
+  labs(y = "Spatial unit", x = "Age [y]") 
+```
+
+### Traits in space Length, Age and Weight
+
+#### in space
+```{r, cache = FALSE}
+# Catchment polygons
+ca_sf <-readRDS(paste0(home,"/R/prep_data/catchment_polygons.rds"))
+ba_sf <-readRDS(paste0(home,"/R/prep_data/basin_polygons.rds"))
+ha_sf <-readRDS(paste0(home,"/R/prep_data/haro_polygons.rds"))
+
+# get su type specific data on silvers
+lht_har <- lht_ests_draws %>%
+  ungroup() %>%
+  summarise(medl = median(meanlength),
+            medw = median(meanweight),
+            meda = median(meanage), .by = c(spat_unit)) %>%
+  left_join(ha_sf %>% rename(spat_unit = haro)) %>%
+  filter(!is.na(ogc_fid))
+
+lht_cat <- lht_ests_draws %>%
+  ungroup() %>%
+  summarise(medl = median(meanlength),
+            medw = median(meanweight),
+            meda = median(meanage), .by = c(spat_unit)) %>%
+  left_join(ca_sf %>% mutate(spat_unit = as.character(main_catch))) %>%
+  filter(!is.na(main_catch))
+  
+lht_bas <- lht_ests_draws %>%
+  ungroup() %>%
+  summarise(medl = median(meanlength),
+            medw = median(meanweight),
+            meda = median(meanage), .by = c(spat_unit)) %>%
+  left_join(ba_sf %>% mutate(spat_unit = sea_basin)) %>%
+  filter(!is.na(sea_basin))
+
+lht_med <- lht_bas %>% st_drop_geometry() %>%
+  select(spat_unit,medl,medw,meda) %>%
+  bind_rows(lht_cat %>% st_drop_geometry() %>%
+              select(spat_unit,medl,medw,meda)) %>%
+  bind_rows(lht_har %>% st_drop_geometry() %>%
+              select(spat_unit,medl,medw,meda))
+            
+pl <- plot_map_Nord +
+  geom_sf(data = lht_bas %>% st_as_sf(), aes(fill = medl), color = NA) +
+  geom_sf(data = lht_cat %>% st_as_sf(), aes(fill = medl), color = NA) +
+  geom_sf(data = lht_har %>% st_as_sf(), aes(fill = medl), color = NA) +
+  scale_fill_viridis_c(option = "C",limits=c(min(lht_med$medl,na.rm = TRUE),max(lht_med$medl,na.rm = TRUE))) +
+  theme_minimal() +
+  labs(fill = "Length [mm]") +
+  theme(
+    axis.title.x = element_blank(),
+    legend.position = c(0.17, 0.75),
+    legend.key.width = unit(0.3, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(size = 8))
+
+pa <- plot_map_Nord +
+  geom_sf(data = lht_bas %>% st_as_sf(), aes(fill = meda), color = NA) +
+  geom_sf(data = lht_cat %>% st_as_sf(), aes(fill = meda), color = NA) +
+  geom_sf(data = lht_har %>% st_as_sf(), aes(fill = meda), color = NA) +
+  scale_fill_viridis_c(option = "C",limits=c(min(lht_med$meda, na.rm = TRUE),max(lht_med$meda,na.rm = TRUE))) +
+  theme_minimal() +
+  labs(fill = "Age [years]") +
+  theme(
+    legend.position = c(0.17, 0.75),
+    legend.key.width = unit(0.3, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(size = 8)
+  )
+
+pw <- plot_map_Nord +
+  geom_sf(data = lht_bas %>% st_as_sf(), aes(fill = medw), color = NA) +
+  geom_sf(data = lht_cat %>% st_as_sf(), aes(fill = medw), color = NA) +
+  geom_sf(data = lht_har %>% st_as_sf(), aes(fill = medw), color = NA) +
+  scale_fill_viridis_c(option = "C",limits=c(min(lht_med$medw, na.rm = TRUE),max(lht_med$medw, na.rm = TRUE))) +
+  theme_minimal() +
+  labs(fill = "Weight [g]") +
+  theme(
+    legend.position = c(0.17, 0.75),
+    legend.key.width = unit(0.3, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(size = 8)
+  ) +
+  theme(axis.title.x=element_blank())
+ 
+pl + pw + pa
+```
+
+#### by su and over space
+```{r, cache = FALSE}
+# probability vs silver
+# df_inddra_mq %>%
+#   left_join(df.sweel3 %>% 
+#                select(length,ind_id)) %>%
+#   ggplot() +
+#   geom_jitter(aes(y = silver, x = p, color = length), alpha = 0.7, position = "jitter", size = 0.3) 
+
+# Weighting by p has very little effect on the density distribution:
+
+pl2 <- df_inddra_mq %>%
+  filter(silver == 1) %>%
+  left_join(df.sweel3 %>% 
+               select(length,ind_id)) %>%
+  left_join(lht_med %>% select(spat_unit,medl)) %>%
+  ggplot(aes(x = length, y = reorder(spat_unit, medl))) + 
+  geom_density_ridges(aes(fill = medl,weight = p),
+                      color = NA, show.legend = FALSE, alpha = 0.3) +
+  geom_density_ridges(data = lht_ests_draws %>%
+                        left_join(lht_med %>% select(spat_unit,medl)),
+                      aes(meanlength, factor(spat_unit), fill = medl), 
+                      color = NA, alpha = 0.9) +
+  scale_fill_viridis_c(name = "Mean length [mm]", option = "C", limits=c(min(lht_med$medl),max(lht_med$medl))) +
+  geom_text(data = . %>% summarise(n = n(), .by = spat_unit) %>% left_join(lht_med %>% select(spat_unit, medl)),
+            aes(x = Inf, label = paste0("n = ", n)),
+            hjust = 1, vjust = -0.2, size = 3, color = "darkgrey") +
+  labs(y = "Spatial unit", x = "Length [mm]") +
+  xlim(400,1250) +
+  theme(axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        axis.title.y=element_blank())
+  
+
+pa2 <- df_inddra_mq %>%
+  filter(silver == 1) %>%
+  left_join(df.sweel3 %>% 
+               select(age,ind_id)) %>%
+  left_join(lht_med %>% select(spat_unit,meda)) %>%
+  ggplot(aes(x = age, y = reorder(spat_unit, meda))) + 
+  geom_density_ridges(aes(fill = meda,weight = p),
+                      color = NA, show.legend = FALSE, alpha = 0.3) +
+  geom_density_ridges(data = lht_ests_draws %>%
+                        left_join(lht_med %>% select(spat_unit,meda)),
+                      aes(meanage, factor(spat_unit), fill = meda), 
+                      color = NA, alpha = 0.9) +
+  scale_fill_viridis_c(name = "Mean age [years]", option = "C", limits=c(min(lht_med$meda),max(lht_med$meda))) +
+  geom_text(data = . %>% summarise(n = n(), .by = spat_unit) %>% left_join(lht_med %>% select(spat_unit, meda)),
+            aes(x = Inf, label = paste0("n = ", n)),
+            hjust = 1, vjust = -0.2, size = 3, color = "darkgrey") +
+  labs(y = "Spatial unit", x = "Aae [years]") +
+  theme(axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        axis.title.y=element_blank())+
+  xlim(NA,max(df.sweel4$age,na.rm=TRUE)+5)
+
+
+pw2 <- df_inddra_mq %>%
+  filter(silver == 1) %>%
+  left_join(df.sweel3 %>% 
+               select(weight,ind_id)) %>%
+  left_join(lht_med %>% select(spat_unit,medw)) %>%
+  ggplot(aes(x = weight, y = reorder(spat_unit, medw))) + 
+  geom_density_ridges(aes(fill = medw,weight = p),
+                      color = NA, show.legend = FALSE, alpha = 0.3) +
+  geom_density_ridges(data = lht_ests_draws %>%
+                        left_join(lht_med %>% select(spat_unit,medw)),
+                      aes(meanweight, factor(spat_unit), fill = medw), 
+                      color = NA, alpha = 0.9) +
+  scale_fill_viridis_c(name = "Mean weight [g]", option = "C", limits=c(min(lht_med$medw),max(lht_med$medw))) +
+  geom_text(data = . %>% summarise(n = n(), .by = spat_unit) %>% left_join(lht_med %>% select(spat_unit, medw)),
+            aes(x = Inf, label = paste0("n = ", n)),
+            hjust = 1, vjust = -0.2, size = 3, color = "darkgrey") +
+  labs(y = "Spatial unit", x = "Weight [g]") +
+  theme(axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        axis.title.y=element_blank()) 
+```
+
+#### plot
+```{r}
+#| fig-width: 7 
+#| fig-height: 12
+# combine all
+pl + pl2 + pw + pw2 + pa + pa2 + plot_layout(nrow = 3)
+ggsave(paste0(home, "/figures/meanall.pdf"), width = 17, height = 22, units = "cm")
+
+```
+
+
+# test distributions
+```{r}
+ggplot() +
+  #stat_function(fun = dgamma, 
+  #            args = list(shape = 1000, rate = 2000)) +
+  #stat_function(fun = dgamma, 
+  #            args = list(shape = 1.5,rate=1.5/0.3), color = "blue") +
+#ggplot() +
+  stat_function(fun = dlnorm, 
+              args = list(meanlog = log(0.1), sdlog = 1)) +
+  stat_function(fun = dlnorm, 
+              args = list(meanlog = 0.1, sdlog = 0.1),color = "red") +
+  xlim(0, 5)
+  # sigma2mu.CV = 1 * 100 
+  # Mmu.CV = log(1) - log(sigma2mu.CV / (1*1) + 1) / 2
+  # S2mu.CV = log(sigma2mu.CV / (1*1) +1 )
+  # mu.CV ~ dlnorm( Mmu.CV, 1/S2mu.CV)
+ggplot()+
+   # stat_function(fun = dgamma, 
+   #             args = list(shape = 1, rate = 1), color = "red") 
+  stat_function(fun = dbeta, 
+               args = list(a_se,b_se), color = "blue") 
+  # stat_function(fun = dunif, 
+  #             args = list(0,100), color = "red") 
+  stat_function(fun = dnorm, 
+               args = list(0,0.1), color = "red") +
+  #stat_function(fun = dexp, 
+  #            args = list(4)) +
+  xlim(0,2)
+```
